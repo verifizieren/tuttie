@@ -6,6 +6,7 @@
 // Pure functions, so the view only ever renders `state`.
 
 export const EMPTY = {
+  id: null,             // this conversation, for the history on this device
   turns: [],            // [{ said, answer, mood, context, tool }]; context/tool: { text, done } progress lines
   phase: "idle",        // idle | thinking | posted | offers | picking | negotiating | approval | booking | booked | done | declined
   request: null,        // the public part of Tuttie's posting
@@ -20,10 +21,10 @@ export const EMPTY = {
   bookingTurn: null,
   answer: "",           // Tuttie's latest answer
   mood: "neutral",      // how it feels (assistant/agent.py MOODS)
-  thought: "",          // the latest reasoning summary title
 };
 
 const validTiers = seals => seals.filter(s => s.valid).map(s => s.tier);
+const newId = () => `c-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 
 /** The turn events belong to: the first one still waiting for an answer, else the last. */
 export function activeTurn(state) {
@@ -34,9 +35,9 @@ export function activeTurn(state) {
 /** A conversation that has ended: answered, nothing waiting for the user or still running. */
 export const finished = state => Boolean(state.answer) && !state.approval && state.turns.every(t => t.answer);
 
-/** The user said something: a new turn. */
+/** The user said something: a new turn (and a new conversation if there is none). */
 export function startTurn(state, said) {
-  return { ...state, turns: [...state.turns, { said }], phase: "thinking" };
+  return { ...state, id: state.id || newId(), turns: [...state.turns, { said }], phase: "thinking" };
 }
 
 /** Tuttie's answer without the timeline citations ([3]) or lines about ignored businesses. */
@@ -83,10 +84,7 @@ function withPayment(state, receipt) {
 /** The next state after one event. Unknown events leave the state as it is. */
 export function applyEvent(state, event) {
   const detail = event.detail || {};
-  if (event.kind === "thinking") {
-    const title = event.summary.match(/^\*\*(.+?)\*\*/);
-    return { ...state, thought: title ? title[1] : state.thought, phase: state.phase === "idle" ? "thinking" : state.phase };
-  }
+  if (event.kind === "thinking") return state.phase === "idle" ? { ...state, phase: "thinking" } : state;
   if (event.kind === "answer") return withAnswer(state, cleanAnswer(event.summary), detail.mood || "neutral");
   if (event.kind === "context") return progress(state, "context", event.summary, detail.phase === "found");
   if (event.kind === "payment" && detail.payload?.status === "paid") {
@@ -165,22 +163,15 @@ export function applyEvent(state, event) {
   return state;
 }
 
-/** A short line for the status under the eyes. */
-export function statusLine(state) {
-  const offers = Object.values(state.hotels).filter(h => h.offer).length;
-  switch (state.phase) {
-    case "thinking": return state.thought || "Thinking…";
-    case "posted": return `Asked ${Object.keys(state.hotels).length} hotels…`;
-    case "offers": return `${offers} offer${offers === 1 ? "" : "s"} in`;
-    case "picking": return "";
-    case "negotiating": return "Negotiating…";
-    case "approval": return "Waiting for your approval";
-    case "booking": return "Booking…";
-    case "booked": return "Booked";
-    case "declined": return "You declined";
-    case "done": return "";
-    default: return "";
-  }
+/** What Tuttie is doing right now, for the line under its eyes: the step still running, or
+ *  "" when it only listens or thinks (the eyes show that). */
+export function currentTask(state) {
+  if (state.approval) return "Waiting for your approval";
+  if (state.phase === "booking") return "Booking…";
+  const turn = state.turns[activeTurn(state)];
+  if (!turn || turn.answer) return "";
+  const running = [turn.tool, turn.context].find(line => line && !line.done);
+  return running ? running.text : "";
 }
 
 /** While Tuttie works it does not hold one face: it moves through these looks, each with a
@@ -199,6 +190,23 @@ export const MOOD = {
   surprised: "surprise", confused: "confusion", sad: "sadness", sorry: "guilt", worried: "fear",
   neutral: "neutral",
 };
+
+/** While Tuttie waits for the user it listens: its eyes stay open and attentive, glance a little
+ *  and nod now and then (y > 0 looks down). Names from lib/face.js. */
+export const LISTENING = [
+  { name: "listening", look: [0, 0] },
+  { name: "attentive", look: [.18, -.08] },
+  { name: "listening", look: [0, .3] },      // a small nod
+  { name: "listening", look: [-.15, -.05] },
+  { name: "attentive", look: [0, 0] },
+];
+
+/** While the user swipes the hotel cards, Tuttie looks down at them with them. */
+export const WATCHING = [
+  { name: "listening", look: [0, .55] },
+  { name: "attentive", look: [.12, .6] },
+  { name: "listening", look: [-.1, .5] },
+];
 
 /** Phases in which Tuttie is busy and the face cycles through THINKING. */
 export const BUSY = new Set(["thinking", "posted", "negotiating", "booking"]);

@@ -1,23 +1,14 @@
-// The controls at the bottom of the open Tuttie card: a status line and the text fallback. Voice is the main interface; typing is a deliberate choice behind a small,
-// dim keyboard icon, and the text field only exists while typing.
+// The controls at the bottom of the open Tuttie card: what Tuttie is doing right now (or a
+// problem), and while typing the text field. Listening and thinking show in Tuttie's eyes,
+// not here; typing is chosen with the keyboard in the dock.
 import { useEffect, useRef, useState } from "react";
 
-function KeyboardIcon() {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">
-      <rect x="2.5" y="6" width="19" height="12" rx="2.5" />
-      <path d="M6 10h.01M9.5 10h.01M13 10h.01M16.5 10h.01M7.5 14h9" />
-    </svg>
-  );
-}
-
 /**
- * @param mode       "closed" | "voice" | "typing"
- * @param status     the status line under it
- * @param onKeyboard switch to typing
- * @param onSend     (text) => void
+ * @param mode    "closed" | "voice" | "typing"
+ * @param status  the task Tuttie is doing now, a problem (e.g. it cannot be reached), or ""
+ * @param onSend  (text) => void
  */
-export default function AgentControls({ mode, status, onKeyboard, onSend }) {
+export default function AgentControls({ mode, status, onSend }) {
   const input = useRef(null);
   const [text, setText] = useState("");
 
@@ -36,17 +27,13 @@ export default function AgentControls({ mode, status, onKeyboard, onSend }) {
 
   return (
     <div className="controls">
-      <div className="status">{status}</div>
-      {mode === "typing" ? (
+      {status && <div className="status">{status}</div>}
+      {mode === "typing" && (
         <form className="composer" onSubmit={submit} autoComplete="off">
           <input ref={input} value={text} onChange={e => setText(e.target.value)}
                  placeholder="Message Tuttie…" enterKeyHint="send" />
           <button type="submit">Send</button>
         </form>
-      ) : (
-        <button className="kbd" type="button" aria-label="Type instead" onClick={onKeyboard}>
-          <KeyboardIcon />
-        </button>
       )}
     </div>
   );
