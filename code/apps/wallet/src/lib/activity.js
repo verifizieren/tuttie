@@ -65,7 +65,10 @@ function withHotel(state, nodeId, name, changes) {
 
 function withAnswer(state, text, mood) {
   const base = withTurn(state), i = activeTurn(base);
-  const turns = base.turns.map((t, n) => (n === i ? { ...t, answer: text, mood } : t));
+  // Tuttie has answered: nothing in this turn is still running, so its progress lines are done.
+  const settle = line => (line ? { ...line, done: true } : line);
+  const turns = base.turns.map((t, n) => (n === i ? { ...t, answer: text, mood, context: settle(t.context),
+                                                       tool: settle(t.tool) } : t));
   return { ...base, turns, answer: text, mood, phase: "done" };
 }
 
@@ -129,7 +132,8 @@ export function applyEvent(state, event) {
   if (event.kind === "a2a" && event.node_id && ["counter", "agreement"].includes(detail.payload?.type)) {
     const h = hotel(state, event.node_id, event.node_name);
     const step = { price: detail.payload.price_chf, final: Boolean(detail.payload.final), type: detail.payload.type };
-    const trail = [h.offer?.price_chf, ...h.rounds.map(r => r.price), step.price].filter(p => p != null).join(" → ");
+    const trail = [h.offer?.price_chf, ...h.rounds.map(r => r.price), step.price].filter(p => p != null)
+      .map(p => `CHF ${p}`).join(" → ");
     const line = step.type === "agreement" ? `Agreed with ${h.name} · CHF ${step.price}` : `Bargaining with ${h.name} · ${trail}`;
     return { ...withHotel(progress(state, "tool", line), event.node_id, event.node_name, {
       rounds: [...h.rounds, step],
