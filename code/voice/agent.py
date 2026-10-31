@@ -25,7 +25,8 @@ from pathlib import Path
 
 import httpx
 from dotenv import load_dotenv
-from livekit.agents import Agent, AgentServer, AgentSession, JobContext, StopResponse, cli
+from livekit.agents import Agent, AgentServer, AgentSession, JobContext, JobProcess, StopResponse, cli
+from livekit import rtc
 from livekit.plugins import elevenlabs, silero
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
@@ -59,9 +60,17 @@ ENDPOINTING = {"min_delay": .3, "max_delay": 2.0}
 UPDATES = {"approval": "Please confirm with Face ID."}
 
 
+def francs(match: re.Match) -> str:
+    """An amount as it is said: "CHF 128" is "128 francs", "CHF 1" is "1 franc"."""
+    amount = match.group(1) or match.group(2)
+    return f"{amount} {'franc' if amount == '1' else 'francs'}"
+
+
 def spoken(answer: str) -> str:
-    """An answer as it should sound: no citations, no markdown, no emoji."""
+    """An answer as it should sound: amounts in francs, no citations, no markdown, no emoji."""
     text = re.sub(r"\s*\[\d+\]", "", answer)
+    text = re.sub(r"\bCHF\s?(\d+(?:[.,]\d+)?)|(\d+(?:[.,]\d+)?)\s?CHF\b", francs, text)
+    text = re.sub(r"\bCHF\b", "francs", text)
     text = re.sub(r"[*_`#]", "", text)
     text = re.sub(r"[\U0001F000-\U0001FFFF☀-➿]", "", text)
     return " ".join(line for line in text.splitlines() if not line.strip().lower().startswith("ignored:")).strip()
@@ -119,10 +128,24 @@ class Tuttie(Agent):
         return options[self.turns % len(options)]
 
 
-async def follow(session: AgentSession, agent: Tuttie, http: httpx.AsyncClient, room: str) -> None:
-    """Speak every answer and the approval prompt from the conversation's timeline."""
+def voice_on(room: rtc.Room) -> bool:
+    """The wallet is in voice mode (card open, not typing): it sets the attribute voice=on.
+
+    The wallet stays in the room with the microphone off while the card is closed, so voice
+    starts at once; Tuttie only speaks while voice mode is on.
+    """
+    return any(p.attributes.get("voice") == "on" for p in room.remote_participants.values())
+
+
+async def follow(session: AgentSession, agent: Tuttie, http: httpx.AsyncClient, room: rtc.Room) -> None:
+    """Speak every answer and the approval prompt from the conversation's timeline, in voice mode."""
     said: set[str] = set()
-    async with http.stream("GET", "/voice/events", params={"room": room}, timeout=None) as stream:
+
+    def say(text: str) -> None:
+        if voice_on(room):
+            session.say(text)
+
+    async with http.stream("GET", "/voice/events", params={"room": room.name}, timeout=None) as stream:
         async for line in stream.aiter_lines():
             if line.startswith("event: reset"):
                 said.clear()
@@ -132,36 +155,41 @@ async def follow(session: AgentSession, agent: Tuttie, http: httpx.AsyncClient, 
             if event["kind"] == "answer":
                 said.clear()  # the next turn may prompt again
                 agent.asked = None  # answered without (or after) a tool: no filler any more
-                session.say(spoken(event["summary"]))
+                say(spoken(event["summary"]))
                 continue
             if event["kind"] != "thinking" and (line := agent.filler()):  # the first tool for the request
-                session.say(line)
+                say(line)
             if prompt := update_for(event, said):
-                session.say(prompt)
+                say(prompt)
 
 
-server = AgentServer()
+def prewarm(proc: JobProcess) -> None:
+    """Load the voice activity model once per worker process, before any wallet connects."""
+    proc.userdata["vad"] = silero.VAD.load(activation_threshold=VAD_THRESHOLD, min_speech_duration=MIN_SPEECH_S)
+
+
+# Idle processes wait with the model loaded, so opening the card only joins one.
+server = AgentServer(setup_fnc=prewarm, num_idle_processes=2)
 
 
 @server.rtc_session()
 async def entry(ctx: JobContext) -> None:
     """One voice session per wallet room (rooms are created by /voice/token)."""
-    await ctx.connect()
     key = os.environ["ELEVENLABS_KEY"]
     http = httpx.AsyncClient(base_url=ASSISTANT_URL, timeout=20,
                              headers={"Authorization": f"Bearer {os.environ['LIVEKIT_API_SECRET']}"})
     session = AgentSession(
         # Only clear, near speech counts: a higher threshold and a minimum length keep voices and
         # noise in the background from starting a turn.
-        vad=silero.VAD.load(activation_threshold=VAD_THRESHOLD, min_speech_duration=MIN_SPEECH_S),
+        vad=ctx.proc.userdata["vad"],
         stt=elevenlabs.STT(api_key=key, model=STT_MODEL, keyterms=KEYTERMS, language_code=LANGUAGE,
                            tag_audio_events=False),
         tts=elevenlabs.TTS(api_key=key, voice_id=VOICE_ID, model=TTS_MODEL, language=LANGUAGE),
         turn_handling={"interruption": INTERRUPTION, "endpointing": ENDPOINTING},
     )
     agent = Tuttie(ctx.room.name, http)
-    await session.start(agent, room=ctx.room)
-    follower = asyncio.create_task(follow(session, agent, http, ctx.room.name))
+    await session.start(agent, room=ctx.room)  # connects to the room itself
+    follower = asyncio.create_task(follow(session, agent, http, ctx.room))
 
     async def cleanup() -> None:
         follower.cancel()
