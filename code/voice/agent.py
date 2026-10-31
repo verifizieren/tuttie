@@ -1,12 +1,18 @@
 """Tuttie's voice: a LiveKit agent that listens and speaks for the user's Tuttie.
 
-It is ears and mouth only, and it keeps quiet: no greeting, a short confirmation as soon as
-the user has asked something, then Tuttie's answer. What the user says (ElevenLabs
+It is ears and mouth only, and it keeps quiet: no greeting, a short filler that matches the
+request only when Tuttie starts using a tool for it (the first tool event on the timeline), then
+Tuttie's answer. Small talk and quick answers get no filler. What the user says (ElevenLabs
 speech-to-text, Silero voice activity) goes into the same conversation the wallet types into
 (POST /voice/say on the assistant), so every tool call runs exactly as when typing: context,
 signed MCP calls, bargaining, booking. It follows that conversation's timeline (GET
 /voice/events) and speaks every answer, also to turns the user started by touch (e.g. the
-booking after swiping), and asks for the Face ID approval. The user can talk over it at any time.
+booking after swiping), and asks for the Face ID approval.
+
+The user can talk at any time, also while Tuttie works or speaks; what they say is queued as
+the next message. Robust in a noisy room: English only, fragments without meaning (one word,
+noises) are dropped, and only real words (two or more, half a second) interrupt Tuttie; if a
+noise cut it off and no words follow, it carries on. The wallet can mute the microphone.
 
 Run from code/: python -m voice.agent start   (scripts/run_all.py does this when configured)
 """
@@ -26,14 +32,29 @@ load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 ASSISTANT_URL = os.environ.get("ASSISTANT_URL", f"http://127.0.0.1:{os.environ.get('ASSISTANT_PORT', '4040')}")
 # ElevenLabs voice: TUTTIE_VOICE_ID in code/.env (library voices such as "Germain", XJeDCVLci9KGsGtVpFLM,
-# need a paid ElevenLabs plan); the default "River" works on every plan.
-VOICE_ID = os.environ.get("TUTTIE_VOICE_ID", "SAz9YHcvj6GT2YYXdXww")
-TTS_MODEL = "eleven_flash_v2_5"  # the fastest ElevenLabs voice model
+# need a paid ElevenLabs plan). The default "Eric" is one of the free conversational voices.
+VOICE_ID = os.environ.get("TUTTIE_VOICE_ID", "cjVigY5qzO86Huf0OWal")
+TTS_MODEL = "eleven_flash_v2_5"  # the fastest ElevenLabs model: the first words come in a fraction of a second
+LANGUAGE = "en"  # Tuttie only speaks English; without this, an accent was heard as German
+MIN_WORDS = 2    # shorter fragments are noise, not a request
+VAD_THRESHOLD = .65  # Silero's default is .5; background voices stay below this more often
+MIN_SPEECH_S = .2    # a click or a clatter is shorter than that
+# Interrupting Tuttie takes real words; a false interruption (no words follow) resumes its speech.
+INTERRUPTION = {"mode": "vad", "min_words": 2, "min_duration": .5, "resume_false_interruption": True}
 STT_MODEL = "scribe_v2_realtime"
 KEYTERMS = ["Tuttie", "Basel", "Gästehaus am Rhein", "Rheinblick", "Alpina", "Luna", "Kleinbasel"]  # heard right
 
-# A quick confirmation as soon as the user has asked something, varied so it never drones.
-CONFIRMATIONS = ["On it.", "Sure.", "Got it.", "One moment.", "Okay."]
+# A filler that matches what the user asked, said when Tuttie starts a tool for it; varied so it never drones.
+FILLERS = {
+    "task": ["Let me take a look.", "Sure, let me check.", "On it, one second."],
+    "question": ["Hmm, let me think.", "Good question, one moment."],
+    "other": ["Sure, one moment.", "Okay, give me a second."],
+}
+TASK_WORDS = ("book", "find", "search", "hotel", "room", "reserve", "need", "want", "get me", "pay", "look for")
+QUESTION_WORDS = ("what", "how", "why", "when", "where", "who", "which", "can", "could", "is", "are", "do", "does",
+                  "will", "would", "should")
+# Quick end of turn: answer soon after the user stops (at most 2 s when the model is unsure).
+ENDPOINTING = {"min_delay": .3, "max_delay": 2.0}
 # The only update in between: the user has to act. The answers themselves come from Tuttie.
 UPDATES = {"approval": "Please confirm with Face ID."}
 
@@ -44,6 +65,21 @@ def spoken(answer: str) -> str:
     text = re.sub(r"[*_`#]", "", text)
     text = re.sub(r"[\U0001F000-\U0001FFFF☀-➿]", "", text)
     return " ".join(line for line in text.splitlines() if not line.strip().lower().startswith("ignored:")).strip()
+
+
+def meaningful(text: str) -> bool:
+    """A real request, not a noise tag like "(laughs)" or a stray word from the room."""
+    words = re.findall(r"[A-Za-zÀ-ÿ']+", re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", text))
+    return len(words) >= MIN_WORDS
+
+
+def filler_kind(text: str) -> str:
+    """What kind of request it is, for a filler that fits: a task, a question or anything else."""
+    lowered = text.lower().strip()
+    if any(word in lowered for word in TASK_WORDS):
+        return "task"
+    first = lowered.split()[0] if lowered.split() else ""
+    return "question" if lowered.endswith("?") or first in QUESTION_WORDS else "other"
 
 
 def update_for(event: dict, said: set[str]) -> str | None:
@@ -64,18 +100,27 @@ class Tuttie(Agent):
         self.room = room
         self.http = http
         self.turns = 0
+        self.asked = None  # what the user asked last, until Tuttie uses a tool for it or answers
 
     async def on_user_turn_completed(self, turn_ctx, new_message) -> None:
         text = (new_message.text_content or "").strip()
-        if text:
-            self.session.say(CONFIRMATIONS[self.turns % len(CONFIRMATIONS)], allow_interruptions=True)
+        if meaningful(text):  # noise and stray words are not requests
             self.turns += 1
+            self.asked = text
             await self.http.post("/voice/say", json={"room": self.room, "text": text})
         raise StopResponse()  # Tuttie answers through the timeline, spoken by follow()
 
+    def filler(self) -> str | None:
+        """A filler fitting the last request, once, when Tuttie starts a tool for it."""
+        if self.asked is None or self.session.agent_state == "speaking":
+            return None
+        options = FILLERS[filler_kind(self.asked)]
+        self.asked = None
+        return options[self.turns % len(options)]
 
-async def follow(session: AgentSession, http: httpx.AsyncClient, room: str) -> None:
-    """Speak short updates and every answer from the conversation's timeline as they come."""
+
+async def follow(session: AgentSession, agent: Tuttie, http: httpx.AsyncClient, room: str) -> None:
+    """Speak every answer and the approval prompt from the conversation's timeline."""
     said: set[str] = set()
     async with http.stream("GET", "/voice/events", params={"room": room}, timeout=None) as stream:
         async for line in stream.aiter_lines():
@@ -85,10 +130,14 @@ async def follow(session: AgentSession, http: httpx.AsyncClient, room: str) -> N
                 continue
             event = json.loads(line[5:])
             if event["kind"] == "answer":
-                said.clear()  # the next turn may update again
-                session.say(spoken(event["summary"]), allow_interruptions=True)
-            elif line := update_for(event, said):
-                session.say(line, allow_interruptions=True)
+                said.clear()  # the next turn may prompt again
+                agent.asked = None  # answered without (or after) a tool: no filler any more
+                session.say(spoken(event["summary"]))
+                continue
+            if event["kind"] != "thinking" and (line := agent.filler()):  # the first tool for the request
+                session.say(line)
+            if prompt := update_for(event, said):
+                session.say(prompt)
 
 
 server = AgentServer()
@@ -102,12 +151,17 @@ async def entry(ctx: JobContext) -> None:
     http = httpx.AsyncClient(base_url=ASSISTANT_URL, timeout=20,
                              headers={"Authorization": f"Bearer {os.environ['LIVEKIT_API_SECRET']}"})
     session = AgentSession(
-        vad=silero.VAD.load(),
-        stt=elevenlabs.STT(api_key=key, model=STT_MODEL, keyterms=KEYTERMS),
-        tts=elevenlabs.TTS(api_key=key, voice_id=VOICE_ID, model=TTS_MODEL),
+        # Only clear, near speech counts: a higher threshold and a minimum length keep voices and
+        # noise in the background from starting a turn.
+        vad=silero.VAD.load(activation_threshold=VAD_THRESHOLD, min_speech_duration=MIN_SPEECH_S),
+        stt=elevenlabs.STT(api_key=key, model=STT_MODEL, keyterms=KEYTERMS, language_code=LANGUAGE,
+                           tag_audio_events=False),
+        tts=elevenlabs.TTS(api_key=key, voice_id=VOICE_ID, model=TTS_MODEL, language=LANGUAGE),
+        turn_handling={"interruption": INTERRUPTION, "endpointing": ENDPOINTING},
     )
-    await session.start(Tuttie(ctx.room.name, http), room=ctx.room)
-    follower = asyncio.create_task(follow(session, http, ctx.room.name))
+    agent = Tuttie(ctx.room.name, http)
+    await session.start(agent, room=ctx.room)
+    follower = asyncio.create_task(follow(session, agent, http, ctx.room.name))
 
     async def cleanup() -> None:
         follower.cancel()
