@@ -16,7 +16,7 @@ can work in parallel without stepping on each other. Contracts live in
          user's agent (code/assistant) <--> marketplace (code/marketplace) <--> registry
                          |                                        (code/registry)
                          v
-              console (apps/old/console): every signed step, live over SSE
+              timeline: every signed step, live over SSE (GET /events)
                                    all signing: code/aps
              demo (code/demo) drives the same real components
 ```
@@ -27,22 +27,23 @@ can work in parallel without stepping on each other. Contracts live in
 | --- | --- | --- | --- | --- |
 | Protocol and signing | `code/aps/` | #10 | done, tested | Python API; formats: envelope, seals, approval |
 | Registry | `code/registry/` | #9 | done | `GET /search`, `GET /nodes/{id}` |
-| Business nodes | `code/node/`, `code/data/nodes/` | #10 | done for direct booking; offers and negotiation to add | signed envelopes; formats: offer, counter-offer |
-| Marketplace (requests, offers, shortlist, negotiation) | `code/marketplace/` | #8, #9, #10 | to build | formats: request, offer, counter-offer, agreement |
-| User's agent | `code/assistant/` | #10 | done for direct booking; marketplace flow to add | UI events over SSE, approvals API |
-| Wallet app (phone) | `code/apps/wallet/` | #2 | card stack, agent view with eyes; not connected yet | approvals API, UI events |
+| Business nodes and company agents | `code/node/`, `code/data/nodes/` | #10 | same agent object for every company (persona, tool catalog, wake-ups, sessions); three hotel agents large / medium / small with public profiles and private negotiation limits; `make_offer` and negotiation tools planned | signed envelopes; formats: business agent, offer, counter-offer |
+| Marketplace (requests, offers, shortlist, negotiation) | `code/marketplace/` (:4010) | #8, #9, #10 | agent layer built (postings, wake-up via `/agent/invoke`, signed offers, shortlist); negotiation to add | formats: request, offer, counter-offer, agreement |
+| Bargaining (step 4) | `code/negotiation/` | #10 | built: hotel `counter_offer` tool within private limits, Tuttie's parallel negotiating subagents; the node server hook is pending | signed Counter / Agreement / Rejection, `POST /tools/counter_offer` |
+| User's agent (Tuttie) | `code/assistant/`, `code/data/agents/` | #10 | done for direct booking; own identity (key, seal, user delegation); subagents with own memory and limited context run in parallel (`assistant/subagents.py`); marketplace flow to add | UI events over SSE, approvals API, `GET /identity` |
+| Sessions, memory, context passing | `code/sessions/` | #8, #10 | done: isolated sessions with memory, used by company agents and Tuttie's subagents; context classed public / negotiation / private | Python API; node session endpoints |
+| Wallet app (phone) | `code/apps/wallet/` (React + Vite, PWA) | #2 | card stack, agent view with eyes; not connected yet | approvals API, UI events |
 | Voice agent | `code/voice/` | #2, #3 | to build | text in/out of the user's agent |
 | Owner view | `code/apps/owner/` | #5 | to build | owner API (to define) that edits `data/nodes/*.json` facts |
-| Presentation site and QR | `code/apps/presentation/` | #1, #6 | to build | links into the wallet and console |
+| Presentation site and QR | `code/apps/presentation/` | #1, #6 | to build | links into the wallet |
 | Demo | `code/demo/` | #3, #2 | to build | drives the user's agent and the apps |
-| First prototype (console, approvals page) | `code/apps/old/` | — | done, kept for reference | UI events over SSE, approvals API |
-| Shared UI pieces | `code/apps/shared/` | — | brand, seal badges, procedural eyes | — |
+| Shared UI pieces | `code/apps/shared/` | — | brand stylesheet, seal badges | — |
 | Pitch, storyline, tech check, numbers | `assets/`, `documentation/` | #1, #3, #4, #7 | team | — |
 
 ## Rules that keep the areas independent
 
 - **The demo runs the real app.** `code/demo/` never has its own UI. It drives the real
-  wallet (and console) by feeding the storyline's input into the same backend the user would use
+  wallet by feeding the storyline's input into the same backend the user would use
   (e.g. the user's lines instead of live speech) and lets the real flow run. Any feature
   the demo shows must exist in the app for real use; demo-only switches are limited to
   input and timing (e.g. `?demo=<script>` on the wallet), never to separate screens.
@@ -51,7 +52,9 @@ can work in parallel without stepping on each other. Contracts live in
 - **Prices never come from an LLM.** They come from node configs and signed messages.
 - **The demo calls the real components**; it never fakes verification
   (`documentation/concept.md`).
-- **Apps are static pages** (HTML + vanilla JS, no build step) served by the assistant at
-  `/<app>/`; shared code goes in `apps/shared/`.
+- **Apps:** the wallet is a React app (Vite) in `code/apps/wallet/`; its build (`dist/`) is
+  served by the assistant at `/wallet/` and `run.sh` builds it. The other apps are static
+  pages (HTML + vanilla JS) served at `/<app>/`. Brand and seal badges are shared in
+  `apps/shared/`.
 - **Ports** (team server allows 4000-4049): registry 4000, nodes 4001-4007, assistant and
-  apps 4040. The marketplace takes 4010 when it exists.
+  apps 4040, marketplace 4010.
