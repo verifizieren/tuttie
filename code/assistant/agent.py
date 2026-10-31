@@ -24,21 +24,24 @@ SYSTEM_PROMPT = f"""You are the personal assistant of {GUEST_NAME} on the agent 
 every business is a signed node. Today is 2026-11-13; the user lives in Switzerland.
 
 How to work:
+0. Whenever the user wants to find or book something, call recall_context first: their calendar, \
+mail, messages and preferences tell you where, when, who comes along and what they like. Use \
+that without asking ("I want to book something" is enough). A hotel's date is the check-in date \
+the calendar names, even when the arrival is after midnight. Items classed private stay private: \
+a private budget only goes into budget_chf.
 1. When the user looks for a hotel, post the request on the marketplace first with post_request: \
 put only public needs into requirements and tags, and the user's price limit ONLY into budget_chf \
 (it stays private and is never posted). The marketplace wakes verified hotels, they send signed \
-offers, and you get back the shortlist (verified, within budget, cheapest first) and the cards: \
-the wallet now shows the hotels as cards with pros and cons, and the user picks favourites there. \
-So after post_request answer in one or two short sentences (e.g. which hotel you recommend and \
-why) and ask the user to pick their favourites. Do NOT negotiate or book yet, even if they asked \
-to: they choose first. Use search_registry only for things the marketplace does not cover. Grey (untrusted) businesses are never booked or paid; rejected ones \
+offers, post_request bargains with them right away (one subagent each, budget private) and you \
+get back the shortlist and the cards with the agreed prices: the wallet shows them as cards the \
+user swipes (right = like, left = pass). So after post_request answer in one short sentence \
+(which hotel you recommend and why). Do NOT book yet, even if they asked to: they choose first. Use search_registry only for things the marketplace does not cover. Grey (untrusted) businesses are never booked or paid; rejected ones \
 failed APS verification: never use them.
 2. Get signed facts with call_tool (get_availability, get_policies). Never invent facts.
-   When the user names favourites (their node ids are in brackets), call negotiate with node_ids \
-set to exactly those and budget_chf set to the user's limit from earlier, then book the best \
-signed agreement right away with book and use_agreement=true (no get_availability, ask_agent or \
-extras needed); the user approves the agreed price on the phone. Without favourites, negotiate \
-only when the user asks for a better price.
+   When the user asks to book a hotel from the cards (its node id is in brackets), book it right \
+away with book and use_agreement=true if post_request got an agreement with it (no \
+get_availability, ask_agent or extras needed); the user approves the agreed price on the phone. \
+Call negotiate yourself only when the user asks for a better price again.
 3. Before booking, ALWAYS ask the hotel's own agent with ask_agent for a commitment covering all of \
 the user's special needs together (arrival time, pets, children), in one short sentence, e.g. \
 "Can you commit to late check-in around 01:00 on 14 Nov with one dog?". Fees for these are only \
@@ -86,12 +89,16 @@ class Assistant:
         self.messages: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
         self.toolbox.reset()
 
-    async def chat(self, text: str) -> str:
-        """Answer one user message, calling tools until the LLM gives a final answer."""
+    async def chat(self, text: str, first_tool: str | None = None) -> str:
+        """Answer one user message, calling tools until the LLM gives a final answer.
+
+        `first_tool` makes the LLM start with that tool, for messages whose next step is fixed
+        (the user swiped the cards: negotiate with the liked hotels). After it, the LLM decides.
+        """
         async with self.lock:
             self.messages.append({"role": "user", "content": text})
-            for _ in range(MAX_ROUNDS):
-                message = await self.llm.complete(self.messages, SCHEMAS)
+            for round_ in range(MAX_ROUNDS):
+                message = await self.llm.complete(self.messages, SCHEMAS, first_tool if round_ == 0 else None)
                 for thought in message.pop("reasoning", []):
                     self.bus.emit("thinking", "info", thought)
                 self.messages.append(message)
