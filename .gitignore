@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+# Demo keys in keys/ are committed on purpose so every teammate gets the same
+# signed registry. Any non-demo key goes in keys/local/, which stays private.
+code/keys/local/
+# Local working notes for the AI assistant; never pushed.
+CLAUDE.md
+# Local reference material (e.g. design examples); not part of the repo.
+.context/
