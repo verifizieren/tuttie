@@ -11,17 +11,17 @@ AVAILABLE, PLANNED = "available", "planned"
 TOOLS = {
     "get_availability": {
         "status": AVAILABLE,
-        "endpoint": "POST /tools/get_availability",
+        "endpoint": "MCP /mcp/ get_availability",
         "description": "Rooms and prices for a date, from the hotel's facts.",
     },
     "get_policies": {
         "status": AVAILABLE,
-        "endpoint": "POST /tools/get_policies",
+        "endpoint": "MCP /mcp/ get_policies",
         "description": "Location, quietness, pets, check-in and cancellation policies.",
     },
     "book": {
         "status": AVAILABLE,
-        "endpoint": "POST /tools/book",
+        "endpoint": "MCP /mcp/ book (signed call)",
         "description": "Confirm a booking; needs the guest's signed approval for exactly the total.",
     },
     "make_offer": {
@@ -35,9 +35,10 @@ TOOLS = {
         "description": "Answer a guest's counter-offer during negotiation, within the owner's limits.",
     },
     "pay": {
-        "status": PLANNED,
-        "endpoint": "POST /tools/pay",
-        "description": "Take a payment under the guest's mandate.",
+        "status": AVAILABLE,
+        "endpoint": "MCP /mcp/ pay (signed call)",
+        "description": "Collect one of the business's charges (e.g. the city tax) after a booking, "
+                       "with the user's approval or mandate.",
     },
 }
 

@@ -3,7 +3,8 @@
 Usage: python -m node.server --config data/nodes/hotel-rheinblick.json [--port 4001]
 
 Every response is a signed envelope from this node's key (keys/<node_id>.json).
-Tools answer only from the config's "facts"; the company's agent (node/agent.py) answers other
+The business's tools (get_availability, get_policies, book) are an MCP server at /mcp/
+(node/mcp_tools.py); they answer only from the config's "facts". The company's agent (node/agent.py) answers other
 agents (POST /agent), is woken by the marketplace (POST /agent/invoke) and describes itself
 (GET /agent/card). Agents that want an ongoing conversation open a session
 (POST /agent/sessions): each session has its own memory, so many run in parallel.
@@ -15,25 +16,23 @@ import argparse
 import asyncio
 import json
 import secrets
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
 from dotenv import load_dotenv
 from fastapi import Body, FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from aps import load_signing_key, public_key_b64, sign_envelope, verify_envelope
-from aps.approval import verify_decision
+from aps.call import call_body
+from aps.gate import ActionGate, Needs
 from aps.keys import load_public_key
-from negotiation.agreement import AgreementInvalid, AgreementRedeemer
-from negotiation.hotel import counter_offer_router, registry_lookup
+from negotiation.agreement import AgreementRedeemer
+from negotiation.hotel import counter_offer_mcp_tool, counter_offer_router, load_authorities, registry_lookup
 from node.agent import BusinessAgent
+from node.mcp_tools import mcp_app, mcp_server
 from sessions import SessionClosed, SessionStore
-
-
-class AvailabilityRequest(BaseModel):
-    date: str
-    guests: int = 1
 
 
 class AgentRequest(BaseModel):
@@ -63,27 +62,27 @@ class BookRequest(BaseModel):
 def create_app(config: dict, http: httpx.AsyncClient | None = None, lookup=registry_lookup) -> FastAPI:
     """Build the FastAPI app for one node config.
 
-    `http` is the client used to send offers to the marketplace, `lookup` how the bargaining tool
-    finds registry records (tests pass in-process ones for both).
+    `http` is the client used to send offers to the marketplace, `lookup` how the action gate
+    and the bargaining tool find registry records (tests pass in-process ones for both).
     """
     node_id = config["node_id"]
     facts = config.get("facts", {})
     signing_key = load_signing_key(node_id)
     own_public_key = public_key_b64(signing_key)
-    user_public_key = load_public_key("user")
-    used_approvals: set[str] = set()
     agreements = AgreementRedeemer(node_id, own_public_key)  # negotiated prices, each bookable once
+    # Checks every signed action call: caller, signature, delegation, agreement, approval.
+    gate = ActionGate(node_id, own_public_key, load_public_key("user"), load_authorities(), lookup, agreements)
+    bookings: set[str] = set()  # booking ids confirmed here, so charges can follow them
+    paid: set[tuple[str, str]] = set()  # (booking id, purpose) already charged
     business_agent = BusinessAgent(config)
     sessions = SessionStore(owner=node_id)
     background: set[asyncio.Task] = set()  # offers being prepared and sent
-    app = FastAPI(title=config["name"])
 
     def signed(payload: dict) -> dict:
         """Wrap a response payload in this node's signed envelope."""
         return sign_envelope(node_id, payload, signing_key)
 
-    @app.post("/tools/get_availability")
-    def get_availability(req: AvailabilityRequest) -> dict:
+    def get_availability(date: str, guests: int = 1) -> dict:
         """Signed list of available rooms and prices for a date."""
         rooms = [
             {k: room[k] for k in ("room_type", "price_chf", "rate")}
@@ -92,13 +91,12 @@ def create_app(config: dict, http: httpx.AsyncClient | None = None, lookup=regis
         return signed({
             "tool": "get_availability",
             "hotel": config["name"],
-            "date": req.date,
-            "guests": req.guests,
+            "date": date,
+            "guests": guests,
             "currency": "CHF",
             "rooms": rooms,
         })
 
-    @app.post("/tools/get_policies")
     def get_policies() -> dict:
         """Signed policies: who the business is (size), location, quietness, dogs, check-in, cancellation."""
         return signed({
@@ -110,65 +108,119 @@ def create_app(config: dict, http: httpx.AsyncClient | None = None, lookup=regis
             "quiet": facts.get("quiet"),
             "quiet_note": facts.get("quiet_note"),
             "policies": facts.get("policies", {}),
+            "charges": facts.get("charges", []),  # collected after a booking with pay
         })
 
-    @app.post("/tools/book")
-    def book(req: BookRequest) -> dict:
-        """Confirm a booking only with the user's signed approval for exactly this total.
+    async def book(call: dict) -> dict:
+        """Book a room for a signed call that passes the action gate (aps/gate.py).
 
-        The total is either a negotiated price (this node's own signed Agreement, redeemed
-        once) or the room's price plus extras, which are this node's own signed A2A
-        commitments: either way the price is the one the node promised, whatever the caller
-        claims.
+        The hotel computes the total itself: the room's price plus extras, which must be its own
+        signed A2A commitments; an agreement in the call (its own signed deal) replaces it with
+        the agreed price. The gate then checks the caller, its signature, the user's delegation
+        for "book" and the user's approval for exactly that amount. The confirmation lists the
+        checks it rests on.
         """
         def refuse(reason: str) -> dict:
             """A signed refusal with the reason."""
             return signed({"tool": "book", "status": "refused", "reason": reason})
 
-        approval = req.approval
-        if not verify_decision(approval, user_public_key):
-            return refuse("approval is not signed by the user")
-        if (approval["action"], approval["payee_node_id"], approval["decision"]) != ("book", node_id, "approved"):
-            return refuse("approval does not approve a booking with this hotel")
-        if approval["approval_id"] in used_approvals:
-            return refuse("approval was already used")
-        agreement = None
-        if req.agreement is not None:
-            try:
-                agreement = agreements.check(req.agreement)
-            except AgreementInvalid as error:
-                return refuse(str(error))
-            total, items = agreement.price_chf, list(agreement.includes)
-        else:
+        body = call_body(call) if isinstance(call, dict) else None
+        if body is None:
+            return refuse("the call is not a signed call")
+        try:
+            req = BookRequest(**body["args"])
+        except ValidationError as error:
+            return refuse(f"invalid arguments: {error.errors()[0]['msg']}")
+        total, items = None, []
+        if req.agreement is None:
             room = next((r for r in facts.get("rooms", []) if r["room_type"] == req.room_type and r.get("available")), None)
             if room is None:
                 return refuse(f"no available room of type {req.room_type}")
-            total, items = room["price_chf"], []
+            total = room["price_chf"]
             for extra in req.extras:
                 commitment = extra.get("payload", {}).get("commitment") if isinstance(extra, dict) else None
                 if not commitment or not verify_envelope(extra, own_public_key, expected_node_id=node_id):
                     return refuse("an extra is not a commitment signed by this hotel")
                 total += commitment["price_chf"]
                 items.append(commitment["item"])
-        if round(total, 2) != round(approval["amount_chf"], 2):
-            return refuse(f"approved CHF {approval['amount_chf']} does not match total CHF {total}")
 
-        used_approvals.add(approval["approval_id"])
-        if agreement is not None:
-            agreements.mark_used(agreement)
+        verdict = await gate.check_action(call, Needs("book", scope="book", approval=True, amount_chf=total))
+        if not verdict.ok:
+            return refuse(verdict.reason)
+        if verdict.agreement is not None:
+            items = list(verdict.agreement.includes)
+        gate.commit(verdict)  # the approval and the agreement cannot be used again
+        booking_id = "BK-" + secrets.token_hex(3).upper()
+        bookings.add(booking_id)
         return signed({
             "tool": "book",
             "status": "confirmed",
-            "booking_id": "BK-" + secrets.token_hex(3).upper(),
+            "booking_id": booking_id,
             "hotel": config["name"],
             "date": req.date,
             "room_type": req.room_type,
             "guest_name": req.guest_name,
             "extras": items,
-            "total_chf": total,
-            "approval_id": approval["approval_id"],
+            "total_chf": verdict.amount_chf,
+            "approval_id": verdict.approval["approval_id"],
             "arrival": facts.get("policies", {}).get("late_arrival"),
+            "checked": verdict.checks + (["commitments"] if req.extras and verdict.agreement is None else []),
         })
+
+    async def pay(call: dict) -> dict:
+        """Collect one of this business's own charges (e.g. the city tax) for one of its bookings.
+
+        The business takes the amount from its config, never from the caller. The gate checks the
+        caller, its signature and the user's delegation, then either the user's approval for
+        exactly this amount or the user's mandate for this purpose (at most CHF 10 a payment).
+        Each charge is collected once per booking.
+        """
+        def refuse(reason: str) -> dict:
+            """A signed refusal with the reason."""
+            return signed({"tool": "pay", "status": "refused", "reason": reason})
+
+        body = call_body(call) if isinstance(call, dict) else None
+        if body is None:
+            return refuse("the call is not a signed call")
+        purpose, booking_id = body["args"].get("purpose"), body["args"].get("booking_id")
+        charge = next((c for c in facts.get("charges", []) if c["purpose"] == purpose), None)
+        if charge is None:
+            return refuse(f"this business has no charge for {purpose!r}")
+        if not isinstance(booking_id, str) or booking_id not in bookings:
+            return refuse("there is no such booking with this business")
+        if (booking_id, purpose) in paid:
+            return refuse(f"the {purpose} for {booking_id} is already paid")
+
+        verdict = await gate.check_action(call, Needs("pay", scope=None, approval=True, mandate=True,
+                                                      amount_chf=charge["price_chf"], purpose=purpose))
+        if not verdict.ok:
+            return refuse(verdict.reason)
+        gate.commit(verdict)  # an approval is used up; a mandate counts what was paid with it
+        paid.add((booking_id, purpose))
+        return signed({
+            "tool": "pay",
+            "status": "paid",
+            "receipt_id": "RC-" + secrets.token_hex(3).upper(),
+            "booking_id": booking_id,
+            "purpose": purpose,
+            "amount_chf": verdict.amount_chf,
+            "paid_with": "mandate" if verdict.mandate is not None else "approval",
+            "checked": verdict.checks,
+        })
+
+    tools = mcp_server(config["name"], {"get_availability": get_availability, "get_policies": get_policies, "book": book,
+                                        "pay": pay},
+                       extra={"counter_offer": counter_offer_mcp_tool(config, signed, lookup)})
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        """Run the MCP server's session manager while the node runs."""
+        async with tools.session_manager.run():
+            yield
+
+    app = FastAPI(title=config["name"], lifespan=lifespan)
+    app.state.mcp = tools  # in-process MCP clients (tests, headless demo) connect to this directly
+    app.mount("/mcp", mcp_app(tools))
 
     @app.post("/agent")
     async def agent(req: AgentRequest) -> dict:
