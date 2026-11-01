@@ -2,15 +2,17 @@
 // problem), and while typing the text field. Listening and thinking show in Tuttie's eyes,
 // not here; typing is chosen with the keyboard in the dock.
 import { useEffect, useRef, useState } from "react";
+import { sendGuard } from "../lib/sendGuard.js";
 
 /**
  * @param mode    "closed" | "voice" | "typing"
  * @param status  the task Tuttie is doing now, a problem (e.g. it cannot be reached), or ""
- * @param onSend  (text) => void
+ * @param onSend  (text) => Promise<boolean>: false if the text did not reach Tuttie
  */
 export default function AgentControls({ mode, status, onSend }) {
   const input = useRef(null);
   const [text, setText] = useState("");
+  const guard = useRef(sendGuard());
 
   // The keyboard opens only when the user chose to type, never on its own.
   useEffect(() => {
@@ -18,11 +20,18 @@ export default function AgentControls({ mode, status, onSend }) {
     else input.current?.blur();
   }, [mode]);
 
-  function submit(e) {
+  // A message that did not reach Tuttie comes back into the field (unless the user already
+  // typed something new), so it is never lost.
+  async function submit(e) {
     e.preventDefault();
-    if (!text.trim()) return;
-    onSend(text.trim());
+    const sent = text.trim();
+    if (!sent || !guard.current.begin(sent)) return;  // a double tap sends once
     setText("");
+    try {
+      if (await onSend(sent) === false) setText(current => current || sent);
+    } finally {
+      guard.current.end(sent);
+    }
   }
 
   return (

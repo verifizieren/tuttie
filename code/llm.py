@@ -21,6 +21,9 @@ from openai import AsyncOpenAI
 
 CLAUDE_MAX_TOKENS = 4096    # Tuttie's answers are one to three sentences; tool calls are small
 CLAUDE_EFFORTS = {"low", "medium", "high"}  # thinking can be off only up to "high"
+# A hung provider must not hang a turn: the SDKs' default timeout is 10 minutes (with retries).
+TIMEOUT_S = float(os.environ.get("LLM_TIMEOUT_S", "40"))
+MAX_RETRIES = 1
 
 
 def to_input(messages: list[dict]) -> list[dict]:
@@ -35,6 +38,18 @@ def to_input(messages: list[dict]) -> list[dict]:
         else:
             items.append({"role": message["role"], "content": message["content"] or ""})
     return items
+
+
+def final_text(texts: list[str]) -> str:
+    """The answer from a response's text parts (after its last tool call), in order: all of them,
+    as paragraphs, so an answer split into two parts keeps both. A last part that is only the
+    "Mood: x" line joins the part before it. A note the model wrote to itself first ("... so
+    I'll report that.") is dropped later by assistant/agent.py drop_notes.
+    """
+    texts = [t.strip() for t in texts if t and t.strip()]
+    if len(texts) > 1 and texts[-1].lower().startswith("mood:"):
+        texts = [*texts[:-2], f"{texts[-2]}\n{texts[-1]}"]
+    return "\n\n".join(texts)
 
 
 def to_tool(schema: dict) -> dict:
@@ -56,7 +71,7 @@ class LLM:
 
     def __init__(self, model: str | None = None, reasoning: bool = True):
         """`reasoning=False` for a non-reasoning model (no reasoning options are sent)."""
-        self.client = AsyncOpenAI()  # reads OPENAI_API_KEY
+        self.client = AsyncOpenAI(timeout=TIMEOUT_S, max_retries=MAX_RETRIES)  # reads OPENAI_API_KEY
         self.model = model or os.environ.get("LLM_MODEL", "gpt-6-luna")
         self.options = {}
         if not reasoning:
@@ -79,7 +94,11 @@ class LLM:
         items = [item.model_dump(exclude_none=True) for item in response.output]
         summaries = [part["text"] for item in items if item["type"] == "reasoning"
                      for part in item.get("summary", []) if part.get("text")]
-        result = {"role": "assistant", "content": response.output_text or None,
+        # Only the last message's text: earlier ones are commentary between tool calls.
+        last =next((i for i in reversed(items) if i["type"] == "message"), None)
+        texts = [part.get("text", "") for part in (last or {}).get("content", [])
+                 if part.get("type") == "output_text"]
+        result = {"role": "assistant", "content": "".join(texts).strip() or None,
                   "reasoning": summaries, "provider_items": items}
         calls = [item for item in items if item["type"] == "function_call"]
         if calls:
@@ -100,16 +119,25 @@ class LLM:
         return json.loads(response.output_text or "{}")
 
 
-def to_claude(messages: list[dict]) -> tuple[str, list[dict]]:
-    """Chat-style messages -> (system prompt, Messages API messages).
+CACHE = {"type": "ephemeral"}
 
-    Tool results become tool_result blocks, grouped into one user message per turn.
+
+def to_claude(messages: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Chat-style messages -> (system blocks, Messages API messages).
+
+    Tool results become tool_result blocks, grouped into one user message per turn. The first
+    system message is the fixed prompt: it is marked for prompt caching (with the tools, which
+    the API renders before it), so every round reuses it. Later system messages are per-round
+    notes (today's date, the current deal data): they follow as a second, uncached block, in the
+    same place the model always saw them (a trial with them after the chat made it ask instead of
+    searching more often).
     """
     system, out = [], []
     for message in messages:
         role, content = message["role"], message.get("content")
         if role == "system":
-            system.append(content)
+            if content:
+                system.append(content)
         elif role == "assistant":
             out.append({"role": "assistant", "content": message.get("provider_items") or content or "..."})
         elif role == "tool":
@@ -120,7 +148,10 @@ def to_claude(messages: list[dict]) -> tuple[str, list[dict]]:
                 out.append({"role": "user", "content": [block]})
         else:
             out.append({"role": "user", "content": content or ""})
-    return "\n\n".join(system), out
+    blocks = [{"type": "text", "text": system[0], "cache_control": CACHE}] if system else []
+    if len(system) > 1:
+        blocks.append({"type": "text", "text": "\n\n".join(system[1:])})
+    return blocks, out
 
 
 def to_claude_tool(schema: dict) -> dict:
@@ -135,7 +166,7 @@ class ClaudeLLM:
 
     def __init__(self, model: str | None = None):
         """The key comes from ANTHROPIC_API_KEY; the effort from LLM_REASONING_EFFORT (default low)."""
-        self.client = AsyncAnthropic()
+        self.client = AsyncAnthropic(timeout=TIMEOUT_S, max_retries=MAX_RETRIES)
         self.model = model or os.environ["LLM_MODEL"]
         effort = os.environ.get("LLM_REASONING_EFFORT", "")
         self.options = {"thinking": {"type": "disabled"},
@@ -149,7 +180,9 @@ class ClaudeLLM:
             model=self.model, max_tokens=CLAUDE_MAX_TOKENS, system=system, messages=chat,
             tools=[to_claude_tool(t) for t in tools], **self.options, **forced)
         blocks = [block.model_dump(exclude_none=True) for block in response.content]
-        text = "".join(b["text"] for b in blocks if b["type"] == "text").strip()
+        # Text after the last tool call (final_text).
+        tail = blocks[max((i + 1 for i, b in enumerate(blocks) if b["type"] == "tool_use"), default=0):]
+        text = final_text([b["text"] for b in tail if b["type"] == "text"])
         result = {"role": "assistant", "content": text or None, "reasoning": [], "provider_items": blocks}
         calls = [b for b in blocks if b["type"] == "tool_use"]
         if calls:

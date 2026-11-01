@@ -31,7 +31,11 @@ Implementation: `aps/canonical.py`.
 ```
 
 Each seal signature = issuer's key over canonical
-`{"node_id", "uid", "public_key", "capabilities", "issuer", "tier"}`.
+`{"node_id", "name", "kind", "endpoint", "uid", "public_key", "capabilities", "issuer", "tier"}`
+(changed 1 Nov 2026: `name`, `kind` and `endpoint` were added, so a sealed record can no longer
+be renamed, relabelled as a user agent or pointed at another host; all records were re-signed).
+`tags` and `delegation` are not sealed (the delegation carries the user's own signature).
+`scripts/issue_seals.py` refuses a `node_id` equal to an authority's issuer id.
 
 `uid` is the Swiss business identification number, `CHE-ddd.ddd.ddd` with a mod-11 check
 digit (eCH-0097, `aps/uid.py`), or `null` for nodes without one. It is always signed, so it
@@ -71,7 +75,9 @@ replays. Envelopes kept on purpose (commitments redeemed at `book`) are checked 
   highest tier among its seals; a node with no seals at all is `grey` (unsigned).
 - Licensed capabilities (listed under an authority's `licenses`, e.g.
   `licensed_legal_ch` for `bar-association-ch`) are granted only with a valid seal
-  from that authority. `can_take_payment` needs tier blue or higher.
+  from that authority. Only an authority's seal on someone else's record counts: a node
+  whose `node_id` equals an authority id and self-seals stays grey, with no licence and
+  no vouched `uid`. `can_take_payment` needs tier blue or higher.
 - A seal from an authority with `"vouches_for_uid": true` (the commercial register) is
   valid only if the record has a valid `uid`. The verdict's `uid` is set only through such
   a seal; any other `uid` in a record is just a claim.
@@ -134,7 +140,8 @@ Key ids: authority issuer ids, node ids, user agent ids (e.g. `ch.tuttie.alex-mu
 ```json
 {
   "step": 3,
-  "kind": "registry | a2t | a2a | marketplace | payment | approval | answer | thinking",
+  "turn": "t2",
+  "kind": "turn | registry | a2t | a2a | marketplace | payment | approval | answer | thinking",
   "node_id": "ch.basel.hotel-rheinblick",
   "node_name": "Hotel Rheinblick",
   "seals": [{ "issuer": "handelsregister-bs", "tier": "gold", "valid": true }],
@@ -144,6 +151,16 @@ Key ids: authority issuer ids, node ids, user agent ids (e.g. `ch.tuttie.alex-mu
 }
 ```
 
+Every request is a **turn**: a typed message (`POST /chat`) or a spoken one (`POST
+/voice/say`) opens it with a `turn` event (`status: "pending"`, `summary` = the user's words,
+`detail: {turn_id, said, source: "text" | "voice"}`), emitted at once, also while an earlier
+request still runs. Every event of that request's run, its `answer` included, carries the id
+in `turn` (`null` for events outside any request). Turn ids (`t1`, `t2`, ...) are unique within
+a conversation. `POST /chat` and `POST /voice/say` return `{accepted, turn_id}`; `/chat` also
+takes `said`, what the user sees as their message when it differs from `message` (after
+swiping the cards: `"Book Hotel X"`). The wallet attaches events to their turn by this id, live
+and when it restores `GET /history`, so a new request never overwrites an earlier answer or
+booking.
 `untrusted` marks a node whose seals are valid but only grey (self-signed or unsigned).
 `thinking` events carry a reasoning summary of the assistant's LLM in `summary`
 (usually `"**Title**\n\nbody"`), with `status: "info"` and no node. The SSE stream also
@@ -163,7 +180,22 @@ messages | mail | calendar | preferences, then `found`; private items such as th
 never in them). `POST /chat {message, first_tool?}`: `first_tool` (`book` or `negotiate`)
 makes that tool the first step; the wallet sends `book` after the user swiped the cards. A
 booking of an agreed deal is always for the posted night. `GET /history` returns this browser's timeline so far (the same
-events the stream replays). Answers no longer list ignored businesses; the wallet shows them.
+events the stream replays) and its conversation id in `X-Conversation-ID`. Reading never
+creates a conversation: for a browser without one, `/history` answers `[]` with the id its
+first conversation will have, `/approvals/pending` `[]`, `/reset` `{ok}` and a decision 404.
+`POST /voice/token` answers 429 (`Retry-After: 60`) after 10 new rooms a minute for one
+conversation or 300 for one client address; a room is never handed out twice.
+`POST /chat` answers 429 (`Retry-After` in seconds, a `detail` sentence for the user) after
+10 turns a minute for one browser or 600 for one client address (an IPv6 address counts by
+its /64). Spoken turns (`POST /voice/say`) have their own count: 20 a minute per browser, and an
+exact card command ("next", "like") while hotel cards can be swiped counts only towards 30 a
+minute; neither uses up the browser's 10 typed turns. A refused body
+(422, or 409 for a stale `conversation_id`) does not count as a turn. `POST /conversations`
+(new chat) answers the same 429 after 10 a minute for one browser or 120 for one client
+address; an empty chat is not kept, so resuming its id is a 410. A browser whose conversation
+was dropped from memory gets a new id for its next one, so an old id is a 409.
+Acting creates it (`POST /chat`, `POST /voice/token`, `POST /conversations`), and so does
+following the promised id on `GET /events?conversation_id=<id>`; another id there is a 409. Answers no longer list ignored businesses; the wallet shows them.
 `answer` events carry `detail.mood`, how the answer feels (one of `MOODS` in
 `assistant/agent.py`, e.g. `excited`, `sorry`); the wallet shows it on Tuttie's face.
 
@@ -204,7 +236,8 @@ signed by the `user` key:
 ```
 
 A delegation is valid only for the agent id and key in its own registry record, until
-`expires_at`, and only for its scopes (`ask_agents`, `negotiate`, `post_requests`, `book`).
+`expires_at`, and only for its scopes (`ask_agents`, `negotiate`, `post_requests`, `book`; `scopes` must be
+a list, a string never verifies).
 `book` lets the agent call the book action for the user (checked by the action gate); each
 booking still needs the user's signed approval for its exact amount (below). Paying is not a
 scope. The
@@ -223,6 +256,27 @@ charge right after the booking without asking. The pending `approval` event carr
 `detail.offer_mandate`; a paid charge is a `payment` event with the receipt in
 `detail.payload`.
 
+A booking approval also carries `terms` (`aps/approval.py`, `booking_terms`):
+`{room_type, date, rate, includes, offer_id?}` (`offer_id` only when an Agreement is
+redeemed). The wallet shows them under the amount, and the signed decision includes them
+(`sign_decision` adds `terms` to the signed body whenever the approval has them;
+`verify_decision` checks them when present). The node books only if the decision's `terms`
+equal the terms it is about to book, so an approval for the non-refundable double cannot
+book the flexible rate. The pending `approval` event carries `detail.terms`.
+
+A payment approval carries `charge` (`aps/approval.py`, `payment_charge`):
+`{purpose, booking_id}`, signed with the decision like `terms`. The gate pays with an approval
+only if its `charge` is exactly this charge of this booking (refusal: `the approval is not for
+the <purpose> of this booking`), so a "city tax for BK-1" approval cannot pay another charge or
+booking of the same amount. Book approvals are unchanged (no `charge`).
+The gate refuses any approval whose signed `decided_at` is more than 900 s old or in the
+future beyond clock skew (`aps/gate.py` `APPROVAL_MAX_AGE_S`): used approvals live in memory, so an old one
+could otherwise book again after a node restart.
+
+`offer_mandate` is only offered for a charge above CHF 0 (`facts.charges[].price_chf` is a
+whole number from 1). If the offered mandate cannot be signed, the decision still counts
+without it, and Tuttie asks for that charge on the phone later.
+
 ## Business tools over MCP (`node/mcp_tools.py`)
 
 Every node serves its tools as an MCP server (Model Context Protocol, Streamable HTTP,
@@ -232,15 +286,32 @@ Each result is the node's signed envelope as JSON text; the caller verifies it a
 node's registry record like any APS reply. Reading tools are open; the actions take a signed
 call (below) and run only through the action gate (`aps/gate.py`):
 
+- `get_availability {date, guests}`: `date` must be `YYYY-MM-DD`, from today (Swiss time) up
+  to 365 days ahead, `guests` a whole number 1-10; otherwise the signed answer is
+  `{tool: "get_availability", status: "refused", reason}` without rooms. `book` refuses such a
+  `date` the same way.
 - `book`: `args` are the `BookRequest` fields. The node computes the total (room plus its own
   signed commitments, or its own signed agreement) and asks the gate with
-  `Needs("book", scope="book", approval=True, amount_chf=total)`. The confirmation
-  `{status: "confirmed", booking_id, total_chf, extras, checked, ...}` lists the gate's checks,
+  `Needs("book", scope="book", approval=True, amount_chf=total)`. An extra whose commitment's
+  `valid_until` has passed, or ends before the booked night, is refused (`the commitment for
+  <item> has expired: ask the hotel again`). Each commitment (known by its envelope signature) is
+  redeemed in one booking only: a second use is refused (`a commitment was already used for
+  another booking: ask the hotel again`), and so is the same one twice in one call. The arrival
+  date the agent's LLM picks for `valid_until` is ignored when past or beyond 365 days and never
+  lies after the session context's `date`. With an agreement the
+  call must name the agreement's `room_type`, `date` and a room with its `rate`, and carry no
+  `extras` (refusals: `the agreement is for a <room> room, not <x>` / `... for the night of
+  <date>, not <x>` / `... for the rate ..., not ...` / `an agreement fixes what is included:
+  book it without extras`); an approval with other `terms` is refused (`the approval is for
+  other terms than this booking ...`). The confirmation
+  `{status: "confirmed", booking_id, total_chf, room_type, rate, offer_id, extras, checked, ...}`
+  names the rate booked (`offer_id` null without an agreement) and lists the gate's checks,
   e.g. `["caller", "signature", "delegation", "agreement", "approval"]`, plus `"commitments"`
   when extras were redeemed.
 - `pay`: `args = {purpose, booking_id, mandate | approval}`. The amount is the charge's
   `price_chf` from `facts.charges`; each charge is paid once per booking at this business.
-  Gate: `Needs("pay", scope=None, approval=True, mandate=True, amount_chf, purpose)`. Receipt:
+  Gate: `Needs("pay", scope=None, approval=True, mandate=True, amount_chf, purpose,
+  booking_id)`; an approval must carry `charge = {purpose, booking_id}` (see Approval). Receipt:
   `{status: "paid", receipt_id, booking_id, purpose, amount_chf, paid_with: "mandate" |
   "approval", checked}`.
 
@@ -325,7 +396,7 @@ approval, agreement, amount_chf}`:
 | 5 | nonce not seen | `the call was already used (replayed nonce)` |
 | 6 | `delegation` with the scope, signed by the user, not expired | `the user has not delegated <scope> to this agent (...)` |
 | 7 | `agreement` (only if `args.agreement`): own signature, valid, unused | `the agreement is not signed by this hotel` / `... has expired` / `... was already booked` / `this business does not negotiate, ...` |
-| 8 | `approval` (if needed): user-signed, approved, this tool and business, unused, exact amount | `the approval is not signed by the user` / `the approval does not approve <tool> with this business` / `the approval was already used` / `approved CHF a does not match the total CHF b` |
+| 8 | `approval` (if needed): user-signed, approved, this tool and business, unused, exact amount | `the approval is not signed by the user` / `the approval does not approve <tool> with this business` / `the approval was already used` / `approved CHF a does not match the total CHF b` / for `pay`: `the approval is not for the <purpose> of this booking` |
 | 8b | or `mandate` (only `pay`, `Needs(mandate=True)`, call has `mandate` and no `approval`) | `the mandate is not signed by the user` / `... is for another agent` / `... for another payee` / `... is for <x>, not <purpose>` / `... has expired` / `CHF a is above the CHF 10 a mandate covers; the user must approve it` / `the mandate's amount is used up` |
 
 `pay` uses `Needs("pay", scope=None, approval=True, mandate=True, amount_chf=<charge>,
@@ -387,6 +458,12 @@ When the marketplace accepts a request it wakes every matching, non-broken busin
 ```
 
 The business can verify the requester itself from `request` (seals, signature, delegation).
+A node checks before its agent thinks: the event must be a valid `PostingCreated` and
+`offer_url` exactly `<MARKETPLACE_URL>/postings/<request_id>/offers` (default
+`http://localhost:4010`, any loopback name counts) or the answer is 422; `request` must be
+signed by `requester_id`, a registered user agent with gold or blue seals and a valid user
+delegation with the `post_requests` scope, at most 5 minutes old and for this `request_id`,
+or the answer is 403.
 Its answer, e.g. `{"interested": true, "next_tool": "make_offer"}` (plain or as the payload
 of a signed envelope), is recorded but advisory; only a signed offer counts.
 
@@ -397,7 +474,10 @@ of a signed envelope), is recorded but advisory; only a signed offer counts.
   "type": "offer",
   "request_id": "rq-7f3a",
   "offer_id": "of-rheinblick-1",
-  "item": "double room 14 Nov",
+  "item": "double room 2026-11-14",
+  "room_type": "double",
+  "date": "2026-11-14",
+  "rate": "best rate, non-refundable",
   "price_chf": 195,
   "includes": ["late check-in after 22:00 with dog"],
   "conditions": ["non-refundable"],
@@ -406,6 +486,9 @@ of a signed envelope), is recorded but advisory; only a signed offer counts.
 ```
 
 Prices come from the node config (`facts.rooms`, `facts.add_ons`), never from an LLM.
+`room_type`, `date` and `rate` (the room's cancellation terms from `facts.rooms`) are the
+bookable terms; they are optional in the model (older offers lack them) but `make_offer`
+always sets them.
 Sent as a signed envelope to the posting's `offer_url`. The marketplace accepts it only from
 an invited business, fresh (≤ 300 s), for this `request_id` and before `valid_until`.
 
@@ -419,7 +502,10 @@ an invited business, fresh (≤ 300 s), for this `request_id` and before `valid_
 | `GET /postings/{id}/shortlist` | best five current offers within budget: by price, grey last |
 
 `status` is `interested`, `declined`, `invited` (no clear answer) or `unreachable`.
-Refusals: `{"refused": true, "reason"}` with 403, 404, 409, 410 or 422.
+Refusals: `{"refused": true, "reason"}` with 403, 404, 409, 410, 422 or 429. `POST /postings`
+answers 429 (`Retry-After` in seconds) after 10 keyless postings a minute from one requester, unless
+the request carries the deployment's `AGENT_WEB_KEY` in `X-Agent-Web-Key` (Tuttie sends it on
+its own postings, so they are never capped). The market keeps the newest 500 postings.
 
 ### Counter-offer (either side, during negotiation; implemented in `code/negotiation/`)
 
@@ -445,7 +531,8 @@ the guest can only accept it (a counter at that price) or walk away.
 ```json
 {
   "type": "agreement", "request_id": "rq-7f3a", "offer_id": "of-rheinblick-1", "round": 2,
-  "item": "double room 2026-11-14", "price_chf": 185,
+  "item": "double room 2026-11-14", "room_type": "double", "date": "2026-11-14",
+  "rate": "best rate, non-refundable", "price_chf": 185,
   "includes": ["late check-in after 22:00 with dog"], "conditions": ["non-refundable"],
   "valid_until": "2026-11-13T22:00:00Z"
 }
@@ -454,7 +541,10 @@ the guest can only accept it (a counter at that price) or walk away.
 The price both sides accept. It is what the user approves on the phone (see Approval) and
 what booking redeems instead of the list price (`negotiation/agreement.py`,
 `AgreementRedeemer`): only with this hotel's own signature, before `valid_until`, and only
-once per `offer_id`; the user's approval must be for exactly `price_chf`. `book` takes it as
+once per `offer_id`; the user's approval must be for exactly `price_chf`. `room_type`,
+`date` and `rate` are copied unchanged from the offer: the agreement is the selected offer,
+and booking it books exactly those terms (Tuttie's `book(use_agreement=true)` refuses LLM
+arguments that would change them, before the phone is asked). `book` takes it as
 an optional `agreement` field once the hook in `node/server.py` is in.
 
 ### Rejection (business → guest agent)
@@ -497,7 +587,14 @@ its floor, and its price is final in the last round or once it reaches the floor
 its own session. The user's real limit is the private context item `max_price_chf`: compared
 in Tuttie's code, never shared or sent. Tuttie opens 10 % below the offer, then moves halfway
 toward the hotel's price, accepts a final or close price within the limit and walks away
-otherwise. The cheapest Agreement is what the user approves.
+otherwise. A signed Agreement counts only at or below Tuttie's last counter (so never above
+the limit) and with the offer's `request_id`, `offer_id`, `item`, `room_type`, `date`, `rate`,
+`includes` and `conditions` unchanged; anything else ends that negotiation as `refused`. The
+cheapest Agreement is what the user approves.
+
+**Tuttie collecting offers** (`assistant/marketplace.py`): Tuttie re-checks every relayed offer
+(seals, signature, `request_id` equal to its own posting, `valid_until` not passed) and keeps
+one offer per hotel, its latest; it waits until every interested hotel has one (or 45 s).
 
 **Strategy numbers** (tuned for the demo; preview with `scripts/bargain_preview.py`):
 `OPENING_DISCOUNT = 0.10` and `TUTTIE_STEP = 0.5` (`negotiation/tuttie.py`), `HOTEL_STEP =
@@ -549,11 +646,17 @@ Tools come from the shared catalog `code/node/catalog.py`; each has a status, `a
 `planned` (`make_offer`, `counter_offer` and `pay` are planned). Private negotiation limits
 live in `facts.negotiation` and never reach a prompt, a reply or the card.
 
-Endpoints of every node (all answers are signed envelopes):
+Endpoints of every node (all answers are signed envelopes). Every endpoint below except
+`GET /agent/card` makes the agent think (an LLM call on the business's account), so when the
+deployment sets `AGENT_WEB_KEY` (`aps/agent_key.py`; `scripts/run_all.py` makes one per run)
+it answers HTTP 401 unless the request carries the key in `X-Agent-Web-Key`. The marketplace
+and Tuttie send it; tools over MCP and `counter_offer` are not affected. Tuttie sends it only to gold or blue nodes:
+it holds no agent conversation with a grey node. `question` and session `message` are at most
+2000 characters, `peer` and `purpose` 200, `context` 8000 bytes as JSON (else HTTP 422).
 
 | Endpoint | Payload of the answer |
 | --- | --- |
-| `GET /agent/card` | `{node_id, business, profile, persona (without boundaries), tools {name: {status, endpoint, description}}, wakes_on, invoke}`; the marketplace reads it to check the subscription |
+| `GET /agent/card` | `{node_id, business, profile, persona (without boundaries), tools {name: {status, endpoint, description}}, wakes_on, invoke}`; the marketplace reads it to check the subscription, from the sealed `endpoint`, and refuses a card signed more than 300 s ago |
 | `POST /agent` `{question, context}` | A2A reply `{answer, commitment}` (see above) |
 | `POST /agent/invoke` with the event itself as body | `{woken_by, interested, reason, next_tool, next_tool_available}`, or `{woken_by, ignored: true, reason}` for events the agent does not subscribe to. If interested in a `posting.created` with `next_tool: make_offer`, the node then sends a signed `Offer` to the posting's `offer_url` in the background |
 
@@ -570,10 +673,16 @@ sessions run in parallel without mixing. Endpoints of every node (answers are si
 
 | Endpoint | Payload of the answer |
 | --- | --- |
-| `POST /agent/sessions` `{peer, purpose, context}` | `{session_id, agent, purpose}` |
+| `POST /agent/sessions` `{peer, purpose, context}` | `{session_id, session_token, agent, purpose}`; HTTP 429 when every session slot is busy |
 | `POST /agent/sessions/{id}/messages` `{message}` | `{session_id, turn, answer, commitment}`; the agent sees the session's history |
 | `GET /agent/sessions/{id}` | the whole session: `{session_id, owner, peer, purpose, status, context, state, turns: [{author, kind, content, at}]}` |
 | `POST /agent/sessions/{id}/close` | `{session_id, status: "closed"}`; later messages get HTTP 409 |
+
+Every call on a session after the open must send the opener's `session_token` in the
+`X-Session-Token` header (HTTP 403 otherwise, 404 for an unknown id). A close waits for a
+reply being written. A session takes at most 100 turns (then 409); a node keeps at most 200
+open sessions (when full, it closes the least recently used idle one) and the 50 most recently
+closed ones. Tuttie closes its session when a negotiation ends.
 
 `context` is what the opening agent chose to share. Every item an agent holds has a
 visibility (`code/sessions/context.py`): `public` (may go into a posting), `negotiation` (may
