@@ -1,7 +1,6 @@
-// A generic bank card in the stack. It only resembles a card: colour and chip, no name,
-// number or other details.
+// Swiss bank cards in the wallet stack. They stay intentionally free of personal details.
 
-/** Contact lines of an EMV chip, drawn over the gold chip. */
+/** Contact lines of an EMV chip, drawn over the metal chip. */
 function Chip() {
   return (
     <span className="chip">
@@ -12,11 +11,22 @@ function Chip() {
   );
 }
 
+/** The bank's real logo, drawn white on the card (files in public/banks/). */
+function BankLogo({ bank }) {
+  return (
+    <span className="bank-brand" aria-hidden="true">
+      <img className={`bank-logo ${bank}`} src={`banks/${bank}-logo.svg`} alt="" />
+    </span>
+  );
+}
+
 /** @param index position in the stack (0 = top), @param color "blue" | "black" */
 export default function BankCard({ index, color }) {
   return (
-    <div className={`card bank bank-${color}`} style={{ "--i": index }}>
+    <div className={`card bank bank-${color}`} style={{ "--i": index }}
+         aria-label={color === "black" ? "UBS card" : "BKB card"}>
       <Chip />
+      <BankLogo bank={color === "black" ? "ubs" : "bkb"} />
     </div>
   );
 }
